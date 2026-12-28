@@ -612,22 +612,110 @@ public sealed class SimConsumerTestkit
         Payload = CloneValue(action.Payload),
     };
 
+    // An explicit stack, like the encoder's: how deeply a payload nests is up to the consumer.
     private static object? CloneValue(object? value)
+    {
+        var open = new Stack<CloneFrame>();
+        var active = new HashSet<object>(ReferenceComparer.Instance);
+        try
+        {
+            var next = value;
+            while (true)
+            {
+                if (IsContainer(next))
+                {
+                    if (!active.Add(next!))
+                    {
+                        throw new ReplayEncodingException(
+                            $"{next!.GetType().FullName} contains itself and has no canonical replay encoding");
+                    }
+
+                    open.Push(new CloneFrame(next!));
+                }
+                else
+                {
+                    var leaf = CloneLeaf(next);
+                    if (open.Count == 0) return leaf;
+                    open.Peek().Add(leaf);
+                }
+
+                while (!open.Peek().TryNext(out next))
+                {
+                    var frame = open.Pop();
+                    frame.Dispose();
+                    active.Remove(frame.Value);
+                    var copy = frame.Copy();
+                    if (open.Count == 0) return copy;
+                    open.Peek().Add(copy);
+                }
+            }
+        }
+        finally
+        {
+            foreach (var frame in open) frame.Dispose();
+        }
+    }
+
+    private static bool IsContainer(object? value) => value is IEnumerable and not (string or byte[]);
+
+    private static object? CloneLeaf(object? value)
     {
         if (value is null or string or bool or byte or sbyte or short or ushort or int or uint
             or long or ulong or float or double or decimal) return value;
         if (value is byte[] bytes) return bytes.ToArray();
-        if (value is IDictionary dictionary)
-        {
-            var copy = new Dictionary<object, object?>();
-            foreach (DictionaryEntry item in dictionary)
-                copy.Add(item.Key, CloneValue(item.Value));
-            return copy;
-        }
-        if (value is IEnumerable sequence)
-            return sequence.Cast<object?>().Select(CloneValue).ToArray();
         _ = ReplayEncoding.Bytes(value);
         return value;
+    }
+
+    // One mapping or sequence being copied.
+    private sealed class CloneFrame : IDisposable
+    {
+        private readonly IEnumerator _items;
+        private readonly Dictionary<object, object?>? _map;
+        private readonly List<object?> _list = [];
+        private object? _key;
+
+        internal CloneFrame(object value)
+        {
+            Value = value;
+            if (value is IDictionary dictionary)
+            {
+                _map = [];
+                _items = dictionary.GetEnumerator();
+            }
+            else
+            {
+                _items = ((IEnumerable)value).Cast<object?>().GetEnumerator();
+            }
+        }
+
+        internal object Value { get; }
+
+        internal bool TryNext(out object? item)
+        {
+            item = null;
+            if (!_items.MoveNext()) return false;
+            if (_map is null)
+            {
+                item = _items.Current;
+                return true;
+            }
+
+            var entry = ((IDictionaryEnumerator)_items).Entry;
+            _key = entry.Key;
+            item = entry.Value;
+            return true;
+        }
+
+        internal void Add(object? copy)
+        {
+            if (_map is null) _list.Add(copy);
+            else _map.Add(_key!, copy);
+        }
+
+        internal object Copy() => _map is null ? _list.ToArray() : _map;
+
+        public void Dispose() => (_items as IDisposable)?.Dispose();
     }
 
     private static IReadOnlyDictionary<string, object?> ActionValue(SimConsumerAction action) =>

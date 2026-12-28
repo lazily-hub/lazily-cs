@@ -354,16 +354,23 @@ public static class Replay
 /// <c>1</c> from <c>"1"</c>; the length is what stops a concatenation of members from being
 /// ambiguous.
 /// </para>
+/// <para>
+/// How deeply a value nests is up to the caller, so no walk here uses a call per level: a stack
+/// overflow would end the process. A value that contains itself has no encoding.
+/// </para>
 /// </remarks>
 public static class ReplayEncoding
 {
     private const int PreviewLimit = 120;
 
+    // Array.MaxLength, which netstandard2.1 does not have.
+    private const int MaxLength = 0x7FFFFFC7;
+
     /// <summary>Encodes <paramref name="value"/> to canonical bytes.</summary>
     /// <param name="value">The observed value.</param>
     /// <returns>The type-tagged, length-framed encoding.</returns>
     /// <exception cref="ReplayEncodingException">When the value has no defined encoding.</exception>
-    public static byte[] Bytes(object? value) => Encode(value, "value");
+    public static byte[] Bytes(object? value) => Encode(value);
 
     /// <summary>The SHA-256 hex digest of <see cref="Bytes"/> of <paramref name="value"/>.</summary>
     /// <param name="value">The observed value.</param>
@@ -380,27 +387,125 @@ public static class ReplayEncoding
     /// </remarks>
     public static string Preview(object? value)
     {
-        string text;
+        var open = new Stack<PreviewFrame>();
+        var active = new HashSet<object>(ReferenceComparer.Instance);
+        var next = value;
+        while (true)
+        {
+            var text = next is IEnumerable sequence and not string
+                ? OpenPreview(sequence, open, active)
+                : PreviewLeaf(next);
+            while (true)
+            {
+                if (text is not null)
+                {
+                    if (open.Count == 0) return text;
+                    open.Peek().Add(text);
+                }
+
+                var frame = open.Peek();
+                if (frame.TryNext(out next, out text)) break;
+                open.Pop();
+                active.Remove(frame.Value);
+            }
+        }
+    }
+
+    // Null when a frame was opened, else the finished rendering.
+    private static string? OpenPreview(
+        IEnumerable sequence,
+        Stack<PreviewFrame> open,
+        HashSet<object> active)
+    {
+        if (!active.Add(sequence)) return $"<cyclic {sequence.GetType().Name}>";
         try
         {
-            text = value switch
+            open.Push(new PreviewFrame(sequence));
+            return null;
+        }
+#pragma warning disable CA1031 // a hostile enumerable must not take down the failure message
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            active.Remove(sequence);
+            return Unrenderable(sequence);
+        }
+    }
+
+    private static string PreviewLeaf(object? value)
+    {
+        try
+        {
+            return Truncate(value switch
             {
                 null => "null",
                 string item => $"\"{item}\"",
-                IEnumerable sequence and not string => "["
-                    + string.Join(", ", sequence.Cast<object?>().Select(Preview))
-                    + "]",
                 _ => value.ToString() ?? string.Empty,
-            };
+            });
         }
 #pragma warning disable CA1031 // a hostile ToString must not take down the failure message
         catch (Exception)
 #pragma warning restore CA1031
         {
-            return $"<unrenderable {value?.GetType().Name}>";
+            return Unrenderable(value);
+        }
+    }
+
+    private static string Unrenderable(object? value) => $"<unrenderable {value?.GetType().Name}>";
+
+    private static string Truncate(string text) =>
+        text.Length > PreviewLimit ? text.Substring(0, PreviewLimit - 1) + "…" : text;
+
+    // One sequence whose members are being rendered.
+    private sealed class PreviewFrame(IEnumerable value)
+    {
+        private readonly IEnumerator<object?> _items = value.Cast<object?>().GetEnumerator();
+        private readonly StringBuilder _text = new("[");
+        private bool _any;
+
+        internal IEnumerable Value { get; } = value;
+
+        internal void Add(string member)
+        {
+            if (_any) _text.Append(", ");
+            _any = true;
+            _text.Append(member);
         }
 
-        return text.Length > PreviewLimit ? text.Substring(0, PreviewLimit - 1) + "…" : text;
+        // False when the sequence is finished, with its rendering in `text`.
+        internal bool TryNext(out object? item, out string? text)
+        {
+            item = null;
+            text = null;
+            try
+            {
+                var more = false;
+                try
+                {
+                    if (_items.MoveNext())
+                    {
+                        item = _items.Current;
+                        more = true;
+                    }
+                }
+                finally
+                {
+                    if (!more) _items.Dispose();
+                }
+
+                if (more) return true;
+            }
+#pragma warning disable CA1031 // a hostile enumerator must not take down the failure message
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+                text = Unrenderable(Value);
+                return false;
+            }
+
+            text = Truncate(_text.Append(']').ToString());
+            return false;
+        }
     }
 
     private static byte[] Hash(byte[] bytes)
@@ -420,108 +525,317 @@ public static class ReplayEncoding
         return builder.ToString();
     }
 
+    private static byte[] Head(char tag, long length) =>
+        Encoding.ASCII.GetBytes(tag + length.ToString(CultureInfo.InvariantCulture) + ":");
+
     private static byte[] Frame(char tag, byte[] body)
     {
-        using var buffer = new MemoryStream(body.Length + 8);
-        buffer.WriteByte((byte)tag);
-        var length = Encoding.ASCII.GetBytes(body.Length.ToString(CultureInfo.InvariantCulture));
-        buffer.Write(length, 0, length.Length);
-        buffer.WriteByte((byte)':');
-        buffer.Write(body, 0, body.Length);
-        return buffer.ToArray();
+        var head = Head(tag, body.Length);
+        var frame = new byte[head.Length + body.Length];
+        head.CopyTo(frame, 0);
+        body.CopyTo(frame, head.Length);
+        return frame;
     }
 
-    private static byte[] Concat(IEnumerable<byte[]> parts)
+    // Containers are kept open on an explicit stack, and a finished one keeps its members as parts:
+    // the bytes are laid out once, at the end. Joining them at every level would copy the innermost
+    // value once per level.
+    private static byte[] Encode(object? value)
     {
-        using var buffer = new MemoryStream();
-        foreach (var part in parts) buffer.Write(part, 0, part.Length);
-        return buffer.ToArray();
+        var open = new Stack<Container>();
+        var active = new HashSet<object>(ReferenceComparer.Instance);
+        var order = new PartOrder();
+        try
+        {
+            var next = value;
+            while (true)
+            {
+                Part part;
+                if (TryLeaf(next, out var leaf))
+                {
+                    part = new Part(leaf);
+                }
+                else
+                {
+                    if (!active.Add(next!))
+                    {
+                        throw new ReplayEncodingException(
+                            $"{Path(open)}: {next!.GetType().FullName} contains itself and has no "
+                            + "canonical replay encoding");
+                    }
+
+                    open.Push(Open(next!, open));
+                    part = default;
+                }
+
+                while (true)
+                {
+                    if (part.Head is not null)
+                    {
+                        if (open.Count == 0) return Layout(part);
+                        open.Peek().Parts.Add(part);
+                    }
+
+                    var frame = open.Peek();
+                    if (frame.TryNext(out next)) break;
+                    frame.Items.Dispose();
+                    open.Pop();
+                    active.Remove(frame.Value);
+                    part = frame.Close(order);
+                }
+            }
+        }
+        finally
+        {
+            foreach (var frame in open) frame.Items.Dispose();
+        }
     }
 
-    // Ordinal over the ENCODED bytes, not over the source values: mapping keys and set members
-    // are not required to be mutually comparable, and two members of different types routinely
-    // are not. Their encodings always are.
-    private static IEnumerable<byte[]> Ordered(IEnumerable<byte[]> parts) =>
-        parts.OrderBy(part => part, ByteOrdinal.Instance);
-
-    private static byte[] Encode(object? value, string path)
+    private static bool TryLeaf(object? value, out byte[] bytes)
     {
         switch (value)
         {
             case null:
-                return Encoding.ASCII.GetBytes("n0:");
+                bytes = Encoding.ASCII.GetBytes("n0:");
+                return true;
             case bool flag:
-                return Encoding.ASCII.GetBytes(flag ? "b1:1" : "b1:0");
+                bytes = Encoding.ASCII.GetBytes(flag ? "b1:1" : "b1:0");
+                return true;
             case Enum item:
                 // The NAME of the enum type is part of the value: two enums that happen to share
                 // an underlying number are not the same observation.
-                return Frame(
-                    'e',
-                    Concat([
-                        Frame('s', Encoding.UTF8.GetBytes(item.GetType().FullName ?? item.GetType().Name)),
-                        Frame('s', Encoding.UTF8.GetBytes(item.ToString())),
-                    ]));
+                var type = Frame('s', Encoding.UTF8.GetBytes(item.GetType().FullName ?? item.GetType().Name));
+                var name = Frame('s', Encoding.UTF8.GetBytes(item.ToString()));
+                bytes = Frame('e', [.. type, .. name]);
+                return true;
             case string text:
-                return Frame('s', Encoding.UTF8.GetBytes(text));
-            case byte[] bytes:
-                return Frame('y', bytes);
+                bytes = Frame('s', Encoding.UTF8.GetBytes(text));
+                return true;
+            case byte[] raw:
+                bytes = Frame('y', raw);
+                return true;
             case sbyte or byte or short or ushort or int or uint or long:
-                return Frame(
+                bytes = Frame(
                     'i',
                     Encoding.ASCII.GetBytes(
                         Convert.ToInt64(value, CultureInfo.InvariantCulture)
                             .ToString(CultureInfo.InvariantCulture)));
+                return true;
             case ulong unsigned:
-                return Frame('i', Encoding.ASCII.GetBytes(unsigned.ToString(CultureInfo.InvariantCulture)));
+                bytes = Frame('i', Encoding.ASCII.GetBytes(unsigned.ToString(CultureInfo.InvariantCulture)));
+                return true;
             case BigInteger big:
-                return Frame('i', Encoding.ASCII.GetBytes(big.ToString(CultureInfo.InvariantCulture)));
+                bytes = Frame('i', Encoding.ASCII.GetBytes(big.ToString(CultureInfo.InvariantCulture)));
+                return true;
             case float single:
-                return EncodeDouble(single);
+                bytes = EncodeDouble(single);
+                return true;
             case double real:
-                return EncodeDouble(real);
+                bytes = EncodeDouble(real);
+                return true;
             case decimal exact:
                 // Its own tag, and its own exact text: a decimal is neither an integer nor the
                 // nearest binary float, and `1.0m` and `1m` are distinct values with distinct bits.
-                return Frame('c', Encoding.ASCII.GetBytes(exact.ToString(CultureInfo.InvariantCulture)));
-            case ReplayEvent replayEvent:
-                return Frame(
-                    'v',
-                    Concat([
-                        Encode(replayEvent.Seq, $"{path}.seq"),
-                        Encode(replayEvent.Name, $"{path}.name"),
-                        Encode(replayEvent.Payload, $"{path}.payload"),
-                    ]));
+                bytes = Frame('c', Encoding.ASCII.GetBytes(exact.ToString(CultureInfo.InvariantCulture)));
+                return true;
+            default:
+                bytes = [];
+                return false;
+        }
+    }
+
+    private static Container Open(object value, Stack<Container> open)
+    {
+        if (value is ReplayEvent replayEvent)
+        {
+            return new Container(value, 'v', [replayEvent.Seq, replayEvent.Name, replayEvent.Payload]);
         }
 
-        if (TryEntries(value, out var entries))
+        if (TryEntries(value, out var entries)) return new Container(value, 'm', Flatten(entries));
+        if (value is IEnumerable members)
         {
-            return Frame(
-                'm',
-                Concat(Ordered(entries.Select(entry => Concat([
-                    Encode(entry.Key, $"{path}[key]"),
-                    Encode(entry.Value, $"{path}[{entry.Key}]"),
-                ])))));
-        }
-
-        if (IsSet(value) && value is IEnumerable members)
-        {
-            return Frame(
-                't',
-                Concat(Ordered(members.Cast<object?>().Select(item => Encode(item, $"{path}{{}}")))));
-        }
-
-        if (value is IEnumerable sequence)
-        {
-            return Frame(
-                'l',
-                Concat(sequence.Cast<object?>()
-                    .Select((item, index) => Encode(item, $"{path}[{index}]"))));
+            return new Container(value, IsSet(value) ? 't' : 'l', members.Cast<object?>());
         }
 
         throw new ReplayEncodingException(
-            $"{path}: {value.GetType().FullName} has no canonical replay encoding; observe a "
+            $"{Path(open)}: {value.GetType().FullName} has no canonical replay encoding; observe a "
             + "plain value, or a mapping/sequence/set of them, instead — falling back on the "
             + "host's default rendering would report a false divergence on every run");
+    }
+
+    // Each key, then its value.
+    private static IEnumerable<object?> Flatten(IEnumerable<KeyValuePair<object?, object?>> entries)
+    {
+        foreach (var entry in entries)
+        {
+            yield return entry.Key;
+            yield return entry.Value;
+        }
+    }
+
+    // Where the member being encoded sits. Only a failure needs it, so only a failure renders it.
+    private static string Path(Stack<Container> open)
+    {
+        var path = new StringBuilder("value");
+        foreach (var frame in open.Reverse()) path.Append(frame.Step());
+        return path.ToString();
+    }
+
+    private static byte[] Layout(Part part)
+    {
+        if (part.Members is null) return part.Head;
+        if (part.Length > MaxLength)
+        {
+            throw new ReplayEncodingException(
+                $"value: the canonical encoding needs {part.Length} bytes, more than one array holds");
+        }
+
+        var bytes = new byte[part.Length];
+        var written = 0;
+        var cursor = new PartCursor();
+        cursor.Reset(part);
+        while (cursor.TryNext(out var chunk))
+        {
+            chunk.CopyTo(bytes, written);
+            written += chunk.Length;
+        }
+
+        return bytes;
+    }
+
+    // Bytes of an encoding: `Head`, then every member's.
+    private readonly struct Part(byte[] head, List<Part>? members = null)
+    {
+        internal byte[] Head { get; } = head;
+
+        internal List<Part>? Members { get; } = members;
+
+        internal long Length { get; } = head.Length + Total(members);
+
+        internal static long Total(List<Part>? members)
+        {
+            var total = 0L;
+            if (members is null) return total;
+            foreach (var member in members) total += member.Length;
+            return total;
+        }
+    }
+
+    // One container whose members are being encoded.
+    private sealed class Container(object value, char tag, IEnumerable<object?> items)
+    {
+        private object? _previous;
+        private object? _current;
+        private long _index = -1;
+
+        internal object Value { get; } = value;
+
+        internal IEnumerator<object?> Items { get; } = items.GetEnumerator();
+
+        internal List<Part> Parts { get; } = [];
+
+        internal bool TryNext(out object? item)
+        {
+            item = null;
+            if (!Items.MoveNext()) return false;
+            _previous = _current;
+            item = _current = Items.Current;
+            _index++;
+            return true;
+        }
+
+        internal string Step() => tag switch
+        {
+            'v' => _index switch { 0 => ".seq", 1 => ".name", _ => ".payload" },
+            'm' => _index % 2 == 0 ? "[key]" : $"[{_previous}]",
+            't' => "{}",
+            _ => $"[{_index}]",
+        };
+
+        internal Part Close(PartOrder order)
+        {
+            var members = Parts;
+            if (tag == 'm')
+            {
+                members = new List<Part>(Parts.Count / 2);
+                for (var index = 0; index < Parts.Count; index += 2)
+                {
+                    members.Add(new Part([], [Parts[index], Parts[index + 1]]));
+                }
+            }
+
+            // Ordinal over the ENCODED bytes, not over the source values: mapping keys and set
+            // members are not required to be mutually comparable, and two members of different
+            // types routinely are not. Their encodings always are.
+            if (tag is 'm' or 't') members.Sort(order);
+            return new Part(ReplayEncoding.Head(tag, Part.Total(members)), members);
+        }
+    }
+
+    // The chunks of a part, in order.
+    private sealed class PartCursor
+    {
+        private readonly Stack<(List<Part> Members, int Next)> _open = new();
+        private byte[]? _head;
+
+        internal void Reset(Part part)
+        {
+            _open.Clear();
+            Enter(part);
+        }
+
+        internal bool TryNext(out byte[] chunk)
+        {
+            while (_head is null)
+            {
+                if (_open.Count == 0)
+                {
+                    chunk = [];
+                    return false;
+                }
+
+                var (members, next) = _open.Pop();
+                if (next == members.Count) continue;
+                _open.Push((members, next + 1));
+                Enter(members[next]);
+            }
+
+            chunk = _head;
+            _head = null;
+            return true;
+        }
+
+        private void Enter(Part part)
+        {
+            _head = part.Head;
+            if (part.Members is not null) _open.Push((part.Members, 0));
+        }
+    }
+
+    // Unsigned byte order of the laid-out parts, a prefix before what it is a prefix of.
+    private sealed class PartOrder : IComparer<Part>
+    {
+        private readonly PartCursor _left = new();
+        private readonly PartCursor _right = new();
+
+        public int Compare(Part x, Part y)
+        {
+            _left.Reset(x);
+            _right.Reset(y);
+            var left = ReadOnlySpan<byte>.Empty;
+            var right = ReadOnlySpan<byte>.Empty;
+            while (true)
+            {
+                while (left.IsEmpty && _left.TryNext(out var chunk)) left = chunk;
+                while (right.IsEmpty && _right.TryNext(out var chunk)) right = chunk;
+                if (left.IsEmpty || right.IsEmpty) return right.IsEmpty.CompareTo(left.IsEmpty);
+                var shared = Math.Min(left.Length, right.Length);
+                var difference = left[..shared].SequenceCompareTo(right[..shared]);
+                if (difference != 0) return difference;
+                left = left[shared..];
+                right = right[shared..];
+            }
+        }
     }
 
     private static byte[] EncodeDouble(double value) =>
@@ -580,26 +894,17 @@ public static class ReplayEncoding
 
     private static bool Implements(object value, string interfaceName) =>
         value.GetType().GetInterfaces().Any(item => item.Name == interfaceName);
+}
 
-    private sealed class ByteOrdinal : IComparer<byte[]>
-    {
-        internal static readonly ByteOrdinal Instance = new();
+/// <summary>Identity, for finding a container that is already open further up.</summary>
+internal sealed class ReferenceComparer : IEqualityComparer<object>
+{
+    internal static readonly ReferenceComparer Instance = new();
 
-        public int Compare(byte[]? x, byte[]? y)
-        {
-            if (ReferenceEquals(x, y)) return 0;
-            if (x is null) return -1;
-            if (y is null) return 1;
-            var shared = Math.Min(x.Length, y.Length);
-            for (var index = 0; index < shared; index++)
-            {
-                var difference = x[index].CompareTo(y[index]);
-                if (difference != 0) return difference;
-            }
+    bool IEqualityComparer<object>.Equals(object? x, object? y) => ReferenceEquals(x, y);
 
-            return x.Length.CompareTo(y.Length);
-        }
-    }
+    int IEqualityComparer<object>.GetHashCode(object obj) =>
+        System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
 }
 
 /// <summary>One entry of an ordered event log.</summary>
@@ -633,6 +938,26 @@ public sealed record ReplayEvent
 
     /// <summary>The event's payload.</summary>
     public object? Payload { get; }
+
+    /// <inheritdoc/>
+    // The text a record prints, without its call per event nested in a payload.
+    public override string ToString()
+    {
+        var text = new StringBuilder();
+        var depth = 1;
+        var item = this;
+        while (true)
+        {
+            text.Append($"{nameof(ReplayEvent)} {{ Seq = {item.Seq}, Name = {item.Name}, Payload = ");
+            if (item.Payload is not ReplayEvent nested) break;
+            item = nested;
+            depth++;
+        }
+
+        text.Append(item.Payload);
+        while (depth-- > 0) text.Append(" }");
+        return text.ToString();
+    }
 }
 
 /// <summary>An ordered event log with a digest over its canonical bytes.</summary>

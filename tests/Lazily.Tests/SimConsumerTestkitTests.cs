@@ -123,6 +123,95 @@ public sealed class SimConsumerTestkitTests
             [new("apply", action), new("apply", action)])));
     }
 
+    [Theory]
+    [InlineData(20_000)]
+    [InlineData(200_000)]
+    public void ADeeplyNestedPayloadIsCopiedForEveryAdapterAndCompared(int depth)
+    {
+        object? payload = 7L;
+        for (var i = 0; i < depth; i++)
+        {
+            payload = i % 2 == 0
+                ? new List<object?> { payload, "x" }
+                : new Dictionary<string, object?> { ["next"] = payload };
+        }
+
+        var action = new SimConsumerAction("set.0", "consumer", "value.set", "1", payload);
+        var scenario = new SimConsumerGeneratedScenario(
+            "consumer_simulation", "1", new string('0', 64), [new("apply", action)]);
+        var (testkit, received) = EchoPair();
+
+        var digests = Assert.Single(testkit.Run(scenario).Checkpoints).ObservationDigests.Values;
+
+        Assert.Single(digests.Distinct());
+        Assert.Equal(2, received.Count);
+        Assert.All(received, item => Assert.NotSame(payload, item.Payload));
+        Assert.NotSame(received[0].Payload, received[1].Payload);
+    }
+
+    [Fact]
+    public void AnObservationThatContainsItselfIsRefused()
+    {
+        var loop = new List<object?>();
+        loop.Add(new Dictionary<string, object?> { ["back"] = loop });
+        var (testkit, _) = EchoPair(loop);
+        var action = new SimConsumerAction("set.0", "consumer", "value.set", "1", 1L);
+
+        var error = Assert.Throws<SimConsumerConformanceException>(() => testkit.Run(new(
+            "consumer_simulation", "1", new string('0', 64), [new("apply", action)])));
+
+        Assert.IsType<ReplayEncodingException>(error.InnerException);
+    }
+
+    /// <summary>Two adapters that observe the payload they were given, or <paramref name="fixedValue"/>.</summary>
+    private static (SimConsumerTestkit Testkit, List<SimConsumerAction> Received) EchoPair(object? fixedValue = null)
+    {
+        var world = new SimConsumerWorldEvidence();
+        var received = new List<SimConsumerAction>();
+        SimConsumerAdapter Adapter(string id, SimConsumerAdapterKind kind)
+        {
+            var real = kind != SimConsumerAdapterKind.InMemory;
+            var history = new List<SimConsumerAction>();
+            return new SimConsumerAdapter
+            {
+                Id = id,
+                Kind = kind,
+                ProtocolId = "value.protocol.v1",
+                ReducerId = "value.reducer.v1",
+                ProductionReducerId = "value.reducer.v1",
+                ServiceId = real ? "postgres.service" : "",
+                Ports = [new SimConsumerPort("state.store", "storage", SimConsumerPortDeterminism.Deterministic)],
+                Probe = real ? () => { } : null,
+                MaterializedHistory = real ? () => history : null,
+                WorldEvidence = real ? null : () => world,
+                Reset = history.Clear,
+                Apply = action =>
+                {
+                    received.Add(action);
+                    history.Add(action);
+                    if (!real) world.Record(action.Id);
+                },
+                Observe = () => new Dictionary<string, object?>
+                {
+                    ["consumer.value"] = fixedValue ?? history[^1].Payload,
+                },
+            };
+        }
+
+        return (
+            new SimConsumerTestkit(new()
+            {
+                SimulationAdapterId = "memory",
+                RequiredRealAdapters = [SimConsumerAdapterKind.Postgres],
+                Adapters =
+                [
+                    Adapter("memory", SimConsumerAdapterKind.InMemory),
+                    Adapter("postgres.integration", SimConsumerAdapterKind.Postgres),
+                ],
+            }),
+            received);
+    }
+
     private static BuiltKit Build(
         JsonElement root,
         JsonElement scenario,
