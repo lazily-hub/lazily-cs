@@ -27,6 +27,7 @@ public sealed class Effect : ReactiveNode
     private Action? _cleanup;
     private bool _active;
     private bool _running;
+    private bool _checking;
 
     /// <summary>
     /// Marks a scheduled effect that must rerun without a dependency freshness check, because it
@@ -137,10 +138,29 @@ public sealed class Effect : ReactiveNode
     internal bool DependenciesChanged()
     {
         var changed = false;
-        foreach (var d in Dependencies.ToArray())
+        _checking = true;
+        try
         {
-            if (d.Refresh()) changed = true;
+            foreach (var d in Dependencies.ToArray())
+            {
+                if (d.Refresh()) changed = true;
+            }
+            return changed || ForceRun;
         }
-        return changed;
+        finally
+        {
+            _checking = false;
+            ForceRun = false;
+        }
+    }
+
+    /// <summary>
+    /// Records that a node this effect read was refreshed to a different value by someone else's
+    /// read. <see cref="DependenciesChanged"/> will find that node clean, so an effect that has yet
+    /// to decide whether to rerun must remember it. One that is running reads the new value itself.
+    /// </summary>
+    internal void DependencyMoved()
+    {
+        if (!_running && (_checking || Ctx.IsScheduled(this))) ForceRun = true;
     }
 }

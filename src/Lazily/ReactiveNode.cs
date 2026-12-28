@@ -232,7 +232,8 @@ public abstract class ReactiveNode
     /// False on the pull-time path. An effect reached there was already reached by the
     /// write's own cascade — a node only becomes stale through that cascade — so
     /// re-scheduling it would run an effect a second time merely because one of its
-    /// dependencies happened to recompute while the effect was mid-flush.
+    /// dependencies happened to recompute while the effect was mid-flush. One that is still
+    /// waiting for its turn is told that a dependency changed; see <see cref="Effect.DependencyMoved"/>.
     /// </param>
     internal void MarkDependents(bool scheduleEffects)
     {
@@ -270,6 +271,7 @@ public abstract class ReactiveNode
                 // Effects are sinks: scheduled (or, during teardown, deliberately not),
                 // never marked, and never descended through.
                 if (scheduleEffects) eff.MarkStale(entry.Force);
+                else if (entry.Force) eff.DependencyMoved();
                 continue;
             }
 

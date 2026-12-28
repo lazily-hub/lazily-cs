@@ -237,6 +237,8 @@ public sealed class Context : IComputeOps
         if (_scheduledEffects.Add(e)) _pendingEffects.Add(e);
     }
 
+    internal bool IsScheduled(Effect e) => _scheduledEffects.Contains(e);
+
     internal void RemovePendingEffect(Effect e)
     {
         _scheduledEffects.Remove(e);

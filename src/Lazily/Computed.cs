@@ -117,7 +117,9 @@ public sealed class Computed<T> : ReactiveNode, ITrackable<T>, ICacheable, IDisp
 
     internal override bool FinishRefresh(bool dependencyChanged)
     {
-        if (dependencyChanged) return RecomputeNow();
+        // ForceRecompute: refreshing one dependency can refresh another one on the way. The walk
+        // then finds that one clean, and only the mark it left here says that it changed.
+        if (dependencyChanged || ForceRecompute) return RecomputeNow();
 
         // Nothing upstream moved: the cached value is still correct.
         MarkClean();
