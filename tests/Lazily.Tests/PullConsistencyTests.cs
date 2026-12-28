@@ -275,4 +275,37 @@ public sealed class PullConsistencyTests
             }
         }
     }
+
+    [Fact]
+    public void AnEffectThatThrowsDoesNotSilenceTheOnesBehindIt()
+    {
+        var ctx = new Context();
+        var source = ctx.Source(0);
+        var before = Watch();
+        ctx.Effect(c =>
+        {
+            if (source.Get(c) == 1) throw new InvalidOperationException("effect");
+            return null;
+        });
+        var after = Watch();
+
+        Assert.Throws<InvalidOperationException>(() => source.Set(1));
+        source.Set(2);
+        source.Set(3);
+
+        // Which of them ran before the one that threw is not part of the contract.
+        Assert.Equal([2, 3], before.TakeLast(2));
+        Assert.Equal([2, 3], after.TakeLast(2));
+
+        List<int> Watch()
+        {
+            var seen = new List<int>();
+            ctx.Effect(c =>
+            {
+                seen.Add(source.Get(c));
+                return null;
+            });
+            return seen;
+        }
+    }
 }

@@ -310,6 +310,7 @@ public sealed class Context : IComputeOps
                     {
                         if (_pendingEffects[i] is { } stranded) _scheduledEffects.Remove(stranded);
                     }
+                    _effectsHead = _pendingEffects.Count;
                     return;
                 }
 
@@ -334,7 +335,9 @@ public sealed class Context : IComputeOps
         }
         finally
         {
-            _pendingEffects.Clear();
+            // An effect that threw leaves the ones behind it waiting. They stay for the next flush:
+            // dropped here while still marked as scheduled, they would never run again.
+            _pendingEffects.RemoveRange(0, _effectsHead);
             _effectsHead = 0;
             _flushingEffects = false;
         }
