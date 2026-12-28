@@ -368,11 +368,16 @@ public sealed class SeqCrdt<TKey, TValue>
             index++;
             if (low < high)
             {
-                var lowerTail =
-                    lower is { } value && index < value.Length
-                        ? value[index..]
-                        : [];
-                result.AddRange(KeyBetween(lowerTail, upper: null));
+                // Below `upper` from here on, so only `lower`'s tail bounds the key: copy its 255s,
+                // which leave no room, and take the midpoint above the first other digit.
+                var digit = DigitAt(lower, index);
+                while (digit == 255)
+                {
+                    result.Add(255);
+                    digit = DigitAt(lower, ++index);
+                }
+
+                result.Add((byte)((digit + 256) / 2));
                 return [.. result];
             }
         }
@@ -380,6 +385,9 @@ public sealed class SeqCrdt<TKey, TValue>
         result.Add(128);
         return [.. result];
     }
+
+    private static int DigitAt(byte[]? key, int index) =>
+        key is not null && index < key.Length ? key[index] : 0;
 
     private sealed class Entry(
         LwwRegister<TValue> value,

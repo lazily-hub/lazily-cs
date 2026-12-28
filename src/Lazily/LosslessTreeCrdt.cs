@@ -377,6 +377,9 @@ public sealed class LosslessTreeCrdt
     : ICrdtTree<LosslessTreeCrdt, TreeVersionFrontier, TreeUpdate, string>
 {
     private readonly Dictionary<TreeNodeId, NodeRecord> _nodes = [];
+
+    // Every node's children, tombstoned ones included, in the order they were added to `_nodes`.
+    private readonly Dictionary<TreeNodeId, List<TreeNodeId>> _children = [];
     private readonly List<TreeOp> _log = [];
     private readonly List<TreeOp> _buffered = [];
     private readonly TreeVersionFrontier _frontier = new();
@@ -401,7 +404,7 @@ public sealed class LosslessTreeCrdt
     {
         Peer = peer;
         _counter = source._counter;
-        foreach (var pair in source._nodes) _nodes.Add(pair.Key, pair.Value.Copy());
+        foreach (var pair in source._nodes) AddNode(pair.Key, pair.Value.Copy());
         foreach (var operation in source._log) _log.Add(operation.Copy());
         foreach (var operation in source._buffered) _buffered.Add(operation.Copy());
         foreach (var operation in _log) _frontier.Observe(operation.Id);
@@ -433,7 +436,24 @@ public sealed class LosslessTreeCrdt
     public string Render()
     {
         var builder = new StringBuilder();
-        RenderInto(TreeNodeId.Root, builder);
+
+        // Explicit stack: how deep the document nests is up to the peers.
+        var pending = new Stack<TreeNodeId>();
+        pending.Push(TreeNodeId.Root);
+        while (pending.Count > 0)
+        {
+            var node = pending.Pop();
+            if (!_nodes.TryGetValue(node, out var record)) continue;
+            if (record.Body.Text is { } text)
+            {
+                builder.Append(text.Text);
+                continue;
+            }
+
+            var children = LiveChildren(node);
+            for (var index = children.Count - 1; index >= 0; index--) pending.Push(children[index]);
+        }
+
         return builder.ToString();
     }
 
@@ -640,27 +660,21 @@ public sealed class LosslessTreeCrdt
         return new TreeOpId(_counter, Peer);
     }
 
-    private List<TreeNodeId> LiveChildren(TreeNodeId parent) =>
-        _nodes
-            .Where(
-                pair =>
-                    pair.Value.Parent == parent
-                    && pair.Value.Tombstone is null)
-            .OrderBy(pair => pair.Value.Position)
-            .Select(pair => pair.Key)
-            .ToList();
-
-    private void RenderInto(TreeNodeId node, StringBuilder builder)
+    private void AddNode(TreeNodeId node, NodeRecord record)
     {
-        if (!_nodes.TryGetValue(node, out var record)) return;
-        if (record.Body.Text is { } text)
-        {
-            builder.Append(text.Text);
-            return;
-        }
-
-        foreach (var child in LiveChildren(node)) RenderInto(child, builder);
+        _nodes.Add(node, record);
+        if (record.Parent is not { } parent) return;
+        if (!_children.TryGetValue(parent, out var children)) _children.Add(parent, children = []);
+        children.Add(node);
     }
+
+    private List<TreeNodeId> LiveChildren(TreeNodeId parent) =>
+        _children.TryGetValue(parent, out var children)
+            ? children
+                .Where(child => _nodes[child].Tombstone is null)
+                .OrderBy(child => _nodes[child].Position)
+                .ToList()
+            : [];
 
     private TreePosition KeyAfter(TreeNodeId parent, Optional<TreeNodeId> after)
     {
@@ -711,59 +725,112 @@ public sealed class LosslessTreeCrdt
         _log.Add(operation.Copy());
     }
 
+    /// <summary>
+    /// Applies every buffered operation whose dependencies are held, in the order repeated passes
+    /// over the buffer would: a pass runs in buffer order, and an operation that becomes ready
+    /// behind the pass waits for the next one. A blocked operation is looked at again only when the
+    /// dependency it waits for arrives, so a batch delivered children-first does not cost a pass
+    /// per operation.
+    /// </summary>
     private void DrainBuffered()
     {
-        while (true)
+        var operations = _buffered.ToArray();
+        _buffered.Clear();
+        var blocked = new bool[operations.Length];
+        var waitingForNode = new Dictionary<TreeNodeId, List<int>>();
+        var waitingForOperation = new Dictionary<TreeOpId, List<int>>();
+        var pass = new SortedSet<int>(Enumerable.Range(0, operations.Length));
+        var next = new SortedSet<int>();
+        try
         {
-            var progressed = false;
-            var pending = _buffered.ToArray();
-            _buffered.Clear();
-            foreach (var operation in pending)
+            while (pass.Count > 0)
             {
-                if (_frontier.Contains(operation.Id)) continue;
-                if (DependenciesReady(operation))
+                var at = pass.Min;
+                pass.Remove(at);
+                var operation = operations[at];
+                if (!_frontier.Contains(operation.Id))
                 {
-                    ApplyOperation(operation);
-                    Record(operation);
-                    progressed = true;
+                    var (missingNode, missingOperation) = MissingDependency(operation);
+                    if (missingNode is { } node)
+                    {
+                        Wait(waitingForNode, node, at);
+                    }
+                    else if (missingOperation is { } previous)
+                    {
+                        Wait(waitingForOperation, previous, at);
+                    }
+                    else
+                    {
+                        ApplyOperation(operation);
+                        Record(operation);
+                        if (operation.Operation is CreateNodeOperation create)
+                            Wake(waitingForNode, create.Node, at);
+                        else if (operation.Operation is SplitLeafOperation split)
+                            Wake(waitingForNode, split.NewNode, at);
+                        Wake(waitingForOperation, operation.Id, at);
+                    }
                 }
-                else
-                {
-                    _buffered.Add(operation);
-                }
-            }
 
-            if (!progressed) return;
+                if (pass.Count == 0) (pass, next) = (next, pass);
+            }
+        }
+        finally
+        {
+            for (var index = 0; index < operations.Length; index++)
+            {
+                if (blocked[index] && !_frontier.Contains(operations[index].Id))
+                    _buffered.Add(operations[index]);
+            }
+        }
+
+        void Wait<TKey>(Dictionary<TKey, List<int>> waiting, TKey key, int index)
+            where TKey : notnull
+        {
+            if (!waiting.TryGetValue(key, out var indices)) waiting.Add(key, indices = []);
+            indices.Add(index);
+            blocked[index] = true;
+        }
+
+        void Wake<TKey>(Dictionary<TKey, List<int>> waiting, TKey key, int at)
+            where TKey : notnull
+        {
+            if (!waiting.Remove(key, out var indices)) return;
+            foreach (var index in indices)
+            {
+                blocked[index] = false;
+                (index > at ? pass : next).Add(index);
+            }
         }
     }
 
-    private bool DependenciesReady(TreeOp operation) =>
-        operation.Operation switch
+    /// <summary>The first node or operation that an operation needs and this replica lacks.</summary>
+    private (TreeNodeId? Node, TreeOpId? Operation) MissingDependency(TreeOp operation)
+    {
+        return operation.Operation switch
         {
-            CreateNodeOperation create => _nodes.ContainsKey(create.Parent),
-            TombstoneNodeOperation tombstone => _nodes.ContainsKey(tombstone.Node),
-            ReorderNodeOperation reorder => _nodes.ContainsKey(reorder.Node),
-            EditLeafOperation edit =>
-                _nodes.ContainsKey(edit.Node)
-                && _frontier.Contains(edit.Previous),
-            SplitLeafOperation split =>
-                _nodes.ContainsKey(split.Node)
-                && _frontier.Contains(split.Previous),
-            MergeLeavesOperation merge =>
-                _nodes.ContainsKey(merge.Left)
-                && _nodes.ContainsKey(merge.Right)
-                && _frontier.Contains(merge.PreviousLeft)
-                && _frontier.Contains(merge.PreviousRight),
+            CreateNodeOperation create => (Node(create.Parent), null),
+            TombstoneNodeOperation tombstone => (Node(tombstone.Node), null),
+            ReorderNodeOperation reorder => (Node(reorder.Node), null),
+            EditLeafOperation edit => (Node(edit.Node), Held(edit.Previous)),
+            SplitLeafOperation split => (Node(split.Node), Held(split.Previous)),
+            MergeLeavesOperation merge => (
+                Node(merge.Left) ?? Node(merge.Right),
+                Held(merge.PreviousLeft) ?? Held(merge.PreviousRight)),
 
-            // `false` here does NOT mean "reject": it means "buffer and retry when the frontier
-            // grows". An op whose variant nobody recognises can never become ready, so the lenient
-            // answer parks it in `_buffered` forever — an unbounded silent leak that also stalls
-            // every later op depending on it, with no error anywhere. Fail closed.
+            // Naming no dependency does NOT mean "reject": naming one means "buffer and retry when
+            // it arrives". An op whose variant nobody recognises can never become ready, so the
+            // lenient answer parks it in `_buffered` forever — an unbounded silent leak that also
+            // stalls every later op depending on it, with no error anywhere. Fail closed.
             _ => throw new ArgumentOutOfRangeException(
                 nameof(operation),
                 operation.Operation.GetType().Name,
                 "Unknown tree operation variant has no dependency rule."),
         };
+
+        TreeNodeId? Node(TreeNodeId id) => _nodes.ContainsKey(id) ? null : id;
+
+        TreeOpId? Held(TreeOpId id) => _frontier.Contains(id) ? null : id;
+    }
 
     private void ApplyOperation(TreeOp operation)
     {
@@ -771,7 +838,7 @@ public sealed class LosslessTreeCrdt
         {
             case CreateNodeOperation create:
                 if (_nodes.ContainsKey(create.Node)) return;
-                _nodes.Add(
+                AddNode(
                     create.Node,
                     new NodeRecord(
                         create.Parent,
@@ -823,7 +890,7 @@ public sealed class LosslessTreeCrdt
                 break;
 
             default:
-                // Reached only after DependenciesReady said yes, so an unrecognised variant here
+                // Reached only after MissingDependency found none, so an unrecognised variant here
                 // would be RECORDED into the frontier while applying nothing — the peer would
                 // then believe the op landed and never resend it. Silent divergence is strictly
                 // worse than a rejected update.
@@ -853,7 +920,7 @@ public sealed class LosslessTreeCrdt
         record.TextHead = operationId;
 
         if (_nodes.ContainsKey(split.NewNode)) return;
-        _nodes.Add(
+        AddNode(
             split.NewNode,
             new NodeRecord(
                 record.Parent,
@@ -932,11 +999,16 @@ public sealed class LosslessTreeCrdt
             index++;
             if (low < high)
             {
-                var lowerTail =
-                    lower is { } value && index < value.Length
-                        ? value[index..]
-                        : [];
-                result.AddRange(KeyBetween(lowerTail, upper: null));
+                // Below `upper` from here on, so only `lower`'s tail bounds the key: copy its 255s,
+                // which leave no room, and take the midpoint above the first other digit.
+                var digit = DigitAt(lower, index);
+                while (digit == 255)
+                {
+                    result.Add(255);
+                    digit = DigitAt(lower, ++index);
+                }
+
+                result.Add((byte)((digit + 256) / 2));
                 return [.. result];
             }
         }
@@ -944,6 +1016,9 @@ public sealed class LosslessTreeCrdt
         result.Add(128);
         return [.. result];
     }
+
+    private static int DigitAt(byte[]? key, int index) =>
+        key is not null && index < key.Length ? key[index] : 0;
 
     private sealed class NodeRecord(
         TreeNodeId? parent,
