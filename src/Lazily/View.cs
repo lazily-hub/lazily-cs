@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 
 namespace Lazily;
@@ -143,7 +144,7 @@ internal sealed class View
         {
             try
             {
-                EvalExpr(docExpr.Expr, sid => signals[sid].Get(), null);
+                EvalArg(docExpr.Expr, sid => signals[sid].Get(), null);
             }
             catch (InvalidOperationException err)
             {
@@ -155,7 +156,7 @@ internal sealed class View
         foreach (var docExpr in exprDocs)
         {
             var expr = docExpr.Expr.Clone();
-            exprs[docExpr.Key] = ctx.Computed<ViewValue>(cx => EvalExpr(expr, sid => cx.Get(signals[sid]), null));
+            exprs[docExpr.Key] = ctx.Computed<ViewValue>(cx => EvalArg(expr, sid => cx.Get(signals[sid]), null));
         }
 
         StateChart? chart = chartDef is null ? null : new StateChart(ctx, chartDef);
@@ -194,8 +195,10 @@ internal sealed class View
     internal List<Dictionary<string, object?>> LayoutJson()
     {
         var outList = new List<Dictionary<string, object?>>();
-        void Walk(string id)
+        var pending = new Stack<string>([_root]);
+        while (pending.Count > 0)
         {
+            var id = pending.Pop();
             var node = _nodes[id];
             outList.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
             {
@@ -204,10 +207,9 @@ internal sealed class View
                 ["children"] = node.Children.ToList(),
                 ["flow"] = node.Flow,
             });
-            foreach (var child in node.Children) Walk(child);
+            PushReversed(pending, node.Children);
         }
 
-        Walk(_root);
         return outList;
     }
 
@@ -231,7 +233,21 @@ internal sealed class View
         }
     }
 
-    private void Exec(JsonElement effect, List<Dictionary<string, object?>> trace)
+    // How deep effects, expressions and children nest is up to the document, so every walk in this
+    // file keeps its own stack.
+    private static void PushReversed<T>(Stack<T> pending, List<T> items)
+    {
+        for (var i = items.Count - 1; i >= 0; i--) pending.Push(items[i]);
+    }
+
+    private void Exec(JsonElement root, List<Dictionary<string, object?>> trace)
+    {
+        var pending = new Stack<JsonElement>([root]);
+        while (pending.Count > 0) PushReversed(pending, ExecOne(pending.Pop(), trace));
+    }
+
+    /// <summary>Runs one effect; returns the effects a batch contains.</summary>
+    private List<JsonElement> ExecOne(JsonElement effect, List<Dictionary<string, object?>> trace)
     {
         var obj = Obj(effect, "effect");
         var op = Str(Require(obj, "op"), "effect op");
@@ -267,11 +283,12 @@ internal sealed class View
                     break;
                 }
             case "batch":
-                foreach (var nested in args) Exec(nested, trace);
-                break;
+                return args;
             default:
                 throw new InvalidOperationException("unknown effect op `" + op + "`");
         }
+
+        return [];
     }
 
     private static JsonElement Require(JsonElement obj, string key) =>
@@ -356,7 +373,7 @@ internal sealed class View
         if (value.ValueKind == JsonValueKind.String) return JsonDocument.Parse("{\"op\":\"lit\",\"args\":[" + JsonSerializer.Serialize(value.GetString()) + "]}").RootElement.Clone();
         if (value.ValueKind == JsonValueKind.Object)
         {
-            ValidateExpr(value, signals, false);
+            ValidateArg(value, AsSet(signals), false);
             return value.Clone();
         }
 
@@ -372,16 +389,26 @@ internal sealed class View
 
         if (value.ValueKind == JsonValueKind.Object)
         {
-            ValidateExpr(value, signals, false);
+            ValidateArg(value, AsSet(signals), false);
             return value.Clone();
         }
 
         throw new InvalidOperationException(field + " must be a boolean or an expression");
     }
 
-    private static void ValidateEffect(JsonElement effect, IEnumerable<string> signalIds, bool hasChart)
+    private static ISet<string> AsSet(IEnumerable<string> ids) =>
+        ids as ISet<string> ?? new HashSet<string>(ids, StringComparer.Ordinal);
+
+    private static void ValidateEffect(JsonElement root, IEnumerable<string> signalIds, bool hasChart)
     {
-        var signals = signalIds as ISet<string> ?? new HashSet<string>(signalIds, StringComparer.Ordinal);
+        var signals = AsSet(signalIds);
+        var pending = new Stack<JsonElement>([root]);
+        while (pending.Count > 0) PushReversed(pending, ValidateOneEffect(pending.Pop(), signals, hasChart));
+    }
+
+    /// <summary>Checks the effect itself; returns the effects it contains.</summary>
+    private static List<JsonElement> ValidateOneEffect(JsonElement effect, ISet<string> signals, bool hasChart)
+    {
         var obj = Obj(effect, "effect");
         Allow(obj, "effect", "op", "args");
         var op = Str(Require(obj, "op"), "effect op");
@@ -403,20 +430,26 @@ internal sealed class View
                 break;
             case "batch":
                 if (args.Count == 0) throw new InvalidOperationException("batch takes one or more effects");
-                foreach (var nested in args) ValidateEffect(nested, signals, hasChart);
-                break;
+                return args;
         }
+
+        return [];
     }
 
     private static void ValidateArg(JsonElement value, ISet<string> signals, bool inEffect)
     {
-        if (value.ValueKind == JsonValueKind.Object) ValidateExpr(value, signals, inEffect);
-        else _ = Literal(value);
+        var pending = new Stack<JsonElement>([value]);
+        while (pending.Count > 0)
+        {
+            var next = pending.Pop();
+            if (next.ValueKind == JsonValueKind.Object) PushReversed(pending, ValidateOneExpr(next, signals, inEffect));
+            else _ = Literal(next);
+        }
     }
 
-    private static void ValidateExpr(JsonElement expr, IEnumerable<string> signalIds, bool inEffect)
+    /// <summary>Checks the expression itself; returns the arguments still to be checked.</summary>
+    private static List<JsonElement> ValidateOneExpr(JsonElement expr, ISet<string> signals, bool inEffect)
     {
-        var signals = signalIds as ISet<string> ?? new HashSet<string>(signalIds, StringComparer.Ordinal);
         var obj = Obj(expr, "expression");
         Allow(obj, "expression", "op", "args");
         var op = Str(Require(obj, "op"), "expression op");
@@ -434,27 +467,24 @@ internal sealed class View
                 if (!signals.Contains(sid)) throw new InvalidOperationException("unknown signal `" + sid + "`");
                 break;
             case "call":
-                ValidateCall(args, signals, inEffect);
-                break;
+                return ValidateCall(args, inEffect);
             case "if":
                 if (args.Count != 3) throw new InvalidOperationException("if takes three arguments");
-                foreach (var arg in args) ValidateArg(arg, signals, inEffect);
-                break;
+                return args;
             case "eq":
                 if (args.Count != 2) throw new InvalidOperationException("eq takes two arguments");
-                foreach (var arg in args) ValidateArg(arg, signals, inEffect);
-                break;
+                return args;
             case "concat":
-                foreach (var arg in args) ValidateArg(arg, signals, inEffect);
-                break;
+                return args;
             case "trim":
                 if (args.Count != 1) throw new InvalidOperationException("trim takes one value");
-                ValidateArg(args[0], signals, inEffect);
-                break;
+                return args;
         }
+
+        return [];
     }
 
-    private static void ValidateCall(List<JsonElement> args, ISet<string> signals, bool inEffect)
+    private static List<JsonElement> ValidateCall(List<JsonElement> args, bool inEffect)
     {
         if (args.Count == 0) throw new InvalidOperationException("call takes a name");
         var name = Str(args[0], "call");
@@ -477,95 +507,151 @@ internal sealed class View
                 break;
         }
 
-        if (name != "event")
-        {
-            foreach (var arg in rest) ValidateArg(arg, signals, inEffect);
-        }
+        return rest;
     }
 
     private static void CheckTree(string root, Dictionary<string, Node> nodes)
     {
-        var stack = new HashSet<string>(StringComparer.Ordinal);
+        // The nodes from the root to here, each with the index of the next child to visit.
+        var path = new Stack<(string Id, int Next)>();
+        var onPath = new HashSet<string>(StringComparer.Ordinal);
         var done = new HashSet<string>(StringComparer.Ordinal);
-        void Walk(string id)
+        Enter(root);
+        while (path.Count > 0)
         {
-            if (!stack.Add(id)) throw new InvalidOperationException("children cycle at `" + id + "`");
-            if (!done.Add(id)) throw new InvalidOperationException("node `" + id + "` has more than one parent");
-            done.Remove(id);
-            foreach (var child in nodes[id].Children)
+            var (id, next) = path.Pop();
+            var children = nodes[id].Children;
+            if (next == children.Count)
             {
-                if (!nodes.ContainsKey(child)) throw new InvalidOperationException("children name unknown node `" + child + "`");
-                Walk(child);
+                onPath.Remove(id);
+                done.Add(id);
+                continue;
             }
 
-            stack.Remove(id);
-            done.Add(id);
+            path.Push((id, next + 1));
+            var child = children[next];
+            if (!nodes.ContainsKey(child)) throw new InvalidOperationException("children name unknown node `" + child + "`");
+            Enter(child);
         }
 
-        Walk(root);
+        void Enter(string id)
+        {
+            if (!onPath.Add(id)) throw new InvalidOperationException("children cycle at `" + id + "`");
+            if (done.Contains(id)) throw new InvalidOperationException("node `" + id + "` has more than one parent");
+            path.Push((id, 0));
+        }
+
         if (done.Count != nodes.Count) throw new InvalidOperationException("a node is not reachable from root");
     }
 
-    private static ViewValue EvalExpr(JsonElement expr, Func<string, ViewValue> read, ViewValue? payload)
+    /// <summary>An operator whose operands are being evaluated, left to right.</summary>
+    private sealed class Pending(string op, List<JsonElement> args)
     {
-        var obj = Obj(expr, "expression");
-        var op = Str(Require(obj, "op"), "expression op");
-        var args = Arr(Require(obj, "args"), "expression args");
-        return op switch
+        private readonly StringBuilder _text = new();
+        private int _next;
+        private ViewValue _held;
+        private long _sum;
+
+        /// <summary>The operand to evaluate next, or null when <see cref="Result"/> is ready.</summary>
+        internal JsonElement? Operand()
         {
-            "lit" => Literal(args[0]),
-            "ref" => read(Str(args[0], "ref")),
-            "call" => EvalCall(args, read, payload),
-            "if" => EvalIf(args, read, payload),
-            "eq" => new ViewValue(Kind.Bool, EvalArg(args[0], read, payload).Equals(EvalArg(args[1], read, payload)), 0, ""),
-            "concat" => new ViewValue(Kind.Str, false, 0, string.Concat(args.Select(arg => Stringify(EvalArg(arg, read, payload))))),
-            "trim" => new ViewValue(Kind.Str, false, 0, Stringify(EvalArg(args[0], read, payload)).Trim()),
-            _ => throw new InvalidOperationException("unknown expression op `" + op + "`"),
+            var at = _next++;
+            if (op == "if" && at > 0) return at == 1 ? args[_held.B ? 1 : 2] : null;
+            return at < args.Count ? args[at] : null;
+        }
+
+        /// <summary>Takes the value of the operand returned last.</summary>
+        internal void Accept(ViewValue value)
+        {
+            switch (op)
+            {
+                case "if":
+                    if (_next == 1 && value.K != Kind.Bool) throw new InvalidOperationException("if condition must be a boolean");
+                    break;
+                case "eq":
+                    if (_next == 2) value = new ViewValue(Kind.Bool, _held.Equals(value), 0, "");
+                    break;
+                case "concat":
+                    _text.Append(Stringify(value));
+                    break;
+                case "not":
+                    if (value.K != Kind.Bool) throw new InvalidOperationException("not expects a boolean");
+                    break;
+                case "add":
+                    if (value.K != Kind.Int) throw new InvalidOperationException("add expects integers");
+                    var total = _sum + value.N;
+                    if ((value.N > 0 && total < _sum) || (value.N < 0 && total > _sum)) throw new InvalidOperationException("add overflow");
+                    _sum = total;
+                    break;
+                case "len":
+                    if (value.K != Kind.Str) throw new InvalidOperationException("len expects a string");
+                    break;
+            }
+
+            _held = value;
+        }
+
+        internal ViewValue Result() => op switch
+        {
+            "concat" => new ViewValue(Kind.Str, false, 0, _text.ToString()),
+            "trim" => new ViewValue(Kind.Str, false, 0, Stringify(_held).Trim()),
+            "not" => new ViewValue(Kind.Bool, !_held.B, 0, ""),
+            "add" => new ViewValue(Kind.Int, false, _sum, ""),
+            "len" => new ViewValue(Kind.Int, false, RuneCount(_held.S), ""),
+            _ => _held,
         };
     }
 
-    private static ViewValue EvalIf(List<JsonElement> args, Func<string, ViewValue> read, ViewValue? payload)
+    private static ViewValue EvalArg(JsonElement root, Func<string, ViewValue> read, ViewValue? payload)
     {
-        var cond = EvalArg(args[0], read, payload);
-        if (cond.K != Kind.Bool) throw new InvalidOperationException("if condition must be a boolean");
-        return EvalArg(cond.B ? args[1] : args[2], read, payload);
-    }
-
-    private static ViewValue EvalCall(List<JsonElement> args, Func<string, ViewValue> read, ViewValue? payload)
-    {
-        var name = Str(args[0], "call");
-        var rest = args.Skip(1).ToList();
-        switch (name)
+        var pending = new Stack<Pending>();
+        var current = root;
+        while (true)
         {
-            case "event":
-                return payload ?? throw new InvalidOperationException("event is illegal outside an effect");
-            case "not":
-                var bit = EvalArg(rest[0], read, payload);
-                if (bit.K != Kind.Bool) throw new InvalidOperationException("not expects a boolean");
-                return new ViewValue(Kind.Bool, !bit.B, 0, "");
-            case "add":
-                long sum = 0;
-                foreach (var arg in rest)
+            // Null: an operator, now pending on its operands.
+            var value = EvalLeaf(current, read, payload, pending);
+            while (true)
+            {
+                if (pending.Count == 0) return value!.Value;
+                var top = pending.Peek();
+                if (value is { } operandValue) top.Accept(operandValue);
+                if (top.Operand() is { } operand)
                 {
-                    var value = EvalArg(arg, read, payload);
-                    if (value.K != Kind.Int) throw new InvalidOperationException("add expects integers");
-                    var next = sum + value.N;
-                    if ((value.N > 0 && next < sum) || (value.N < 0 && next > sum)) throw new InvalidOperationException("add overflow");
-                    sum = next;
+                    current = operand;
+                    break;
                 }
 
-                return new ViewValue(Kind.Int, false, sum, "");
-            case "len":
-                var text = EvalArg(rest[0], read, payload);
-                if (text.K != Kind.Str) throw new InvalidOperationException("len expects a string");
-                return new ViewValue(Kind.Int, false, RuneCount(text.S), "");
-            default:
-                throw new InvalidOperationException("unknown call `" + name + "`");
+                pending.Pop();
+                value = top.Result();
+            }
         }
     }
 
-    private static ViewValue EvalArg(JsonElement value, Func<string, ViewValue> read, ViewValue? payload) =>
-        value.ValueKind == JsonValueKind.Object ? EvalExpr(value, read, payload) : Literal(value);
+    private static ViewValue? EvalLeaf(
+        JsonElement value,
+        Func<string, ViewValue> read,
+        ViewValue? payload,
+        Stack<Pending> pending)
+    {
+        if (value.ValueKind != JsonValueKind.Object) return Literal(value);
+        var op = Str(Require(value, "op"), "expression op");
+        var args = Arr(Require(value, "args"), "expression args");
+        switch (op)
+        {
+            case "lit":
+                return Literal(args[0]);
+            case "ref":
+                return read(Str(args[0], "ref"));
+            case "call":
+                var name = Str(args[0], "call");
+                if (name == "event") return payload ?? throw new InvalidOperationException("event is illegal outside an effect");
+                pending.Push(new Pending(name, args.Skip(1).ToList()));
+                return null;
+            default:
+                pending.Push(new Pending(op, args));
+                return null;
+        }
+    }
 
     private static int RuneCount(string text)
     {

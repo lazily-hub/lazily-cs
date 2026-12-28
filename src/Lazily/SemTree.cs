@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 
 namespace Lazily;
 
@@ -55,6 +56,10 @@ public sealed class SemTree<TValue, TDerived>
     private readonly FoldFn<TValue, TDerived> _fold;
     private readonly Dictionary<string, Node> _nodes = new(StringComparer.Ordinal);
 
+    // A node whose fold threw, and what it threw, until its parent has read it.
+    private Node? _failedNode;
+    private ExceptionDispatchInfo? _failure;
+
     private SemTree(Context ctx, FoldFn<TValue, TDerived> fold)
     {
         _ctx = ctx;
@@ -76,48 +81,147 @@ public sealed class SemTree<TValue, TDerived>
     {
         Guard.NotNull(rootSpec, nameof(rootSpec));
         var tree = new SemTree<TValue, TDerived>(ctx, fold) { RootId = rootSpec.Id };
-        tree.BuildNode(rootSpec);
+        tree.BuildNodes(rootSpec);
         return tree;
     }
 
-    private Node BuildNode(TreeNodeSpec<TValue> spec)
+    private void BuildNodes(TreeNodeSpec<TValue> rootSpec)
     {
-        var node = new Node(_ctx.Source(spec.Value));
-        _nodes[spec.Id] = node;
+        // The nodes from the root to here, each with the children still to build. A node's slot is
+        // created once all its children have theirs.
+        var path = new Stack<(Node Node, IEnumerator<TreeNodeSpec<TValue>> Children)>();
+        Open(rootSpec, parent: null);
+        while (path.Count > 0)
+        {
+            var (node, rest) = path.Peek();
+            if (rest.MoveNext())
+            {
+                Open(rest.Current, node);
+                continue;
+            }
 
-        var childOrder = new List<string>();
+            path.Pop();
+            CreateSlot(node);
+        }
+
+        void Open(TreeNodeSpec<TValue> spec, Node? parent)
+        {
+            var node = new Node(parent, _ctx.Source(spec.Value));
+            _nodes[spec.Id] = node;
+            var children = ChildSpecs(spec);
+            node.ChildOrder = [.. children.Select(child => child.Id)];
+            if (parent is not null) parent.Children[spec.Id] = node;
+            path.Push((node, children.GetEnumerator()));
+        }
+    }
+
+    private static List<TreeNodeSpec<TValue>> ChildSpecs(TreeNodeSpec<TValue> spec)
+    {
         var order = spec.Order.Count > 0
             ? spec.Order
             : [.. spec.Children.Keys.OrderBy(key => key, StringComparer.Ordinal)];
+        var children = new List<TreeNodeSpec<TValue>>(order.Count);
         foreach (var childKey in order)
         {
-            if (!spec.Children.TryGetValue(childKey, out var childSpec)) continue;
-            var child = BuildNode(childSpec);
-            childOrder.Add(childSpec.Id);
-            node.ChildSlots[childSpec.Id] = child.Slot!;
+            if (spec.Children.TryGetValue(childKey, out var child)) children.Add(child);
         }
 
+        return children;
+    }
+
+    private void CreateSlot(Node node)
+    {
         // Boxed behind a fresh list per mutation so the cell's guard fires on a real change and
         // nothing else — the same trick the sibling bindings use for a non-comparable sequence.
-        node.ChildKeys = _ctx.Source<IReadOnlyList<string>>(childOrder);
+        node.ChildKeys = _ctx.Source(node.ChildOrder);
 
         // Registered AFTER ChildKeys exists, so the memo observes it and a removal invalidates.
         node.Slot = _ctx.Computed(
             c =>
             {
                 var value = node.Value.Get(c);
-                var keys = node.ChildKeys!.Get(c);
-                var derived = new List<TDerived>(keys.Count);
-                foreach (var kid in keys)
-                {
-                    if (node.ChildSlots.TryGetValue(kid, out var slot)) derived.Add(slot.Get(c));
-                }
-
+                var children = node.Live(node.ChildKeys!.Get(c));
+                Prepare(node, children);
+                var derived = new List<TDerived>(children.Count);
+                foreach (var child in children) derived.Add(Read(c, child));
                 return _fold(value, derived);
             },
             EqualityComparer<TDerived>.Default);
+    }
 
-        return node;
+    /// <summary>
+    /// Computes the stale part of the subtree below <paramref name="top"/> children first, before
+    /// <paramref name="top"/> folds.
+    /// </summary>
+    /// <remarks>
+    /// Left to the folds alone, each first read of a child would nest one compute deeper, and a
+    /// stack overflow ends the process. How deep the tree is, is up to whoever wrote the document.
+    /// </remarks>
+    private void Prepare(Node top, List<Node> children)
+    {
+        if (_failedNode is { } failed && ReferenceEquals(failed.Parent, top)) return;
+        var stale = new List<Node>();
+        var pending = new Stack<Node>(children);
+        while (pending.Count > 0)
+        {
+            var next = pending.Pop();
+            if (!next.Slot!.Stale) continue;
+            stale.Add(next);
+            foreach (var child in next.Live(next.ChildKeys!.Peek())) pending.Push(child);
+        }
+
+        for (var index = stale.Count - 1; index >= 0; index--)
+        {
+            var node = stale[index];
+            try
+            {
+                // A child that changes under a reading parent forces that parent, and the mark stays
+                // if the parent's fold throws. Here the parent has not subscribed yet.
+                if (node.Slot!.Refresh())
+                    ReactiveNode.MarkCone([new ReactiveNode.MarkEntry(node.Parent!.Slot!, Force: true)], scheduleEffects: false);
+            }
+            catch (Exception thrown)
+            {
+                HandUp(node, top, ExceptionDispatchInfo.Capture(thrown));
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fails every node from <paramref name="failed"/> up to the child of <paramref name="top"/>,
+    /// as nested reads would: each parent subscribes to the child that failed, so repairing that
+    /// child reaches whoever reads the root, and later siblings are not computed.
+    /// </summary>
+    private void HandUp(Node failed, Node top, ExceptionDispatchInfo thrown)
+    {
+        for (var node = failed; ; node = node.Parent!)
+        {
+            _failedNode = node;
+            _failure = thrown;
+            var parent = node.Parent!;
+            if (ReferenceEquals(parent, top)) return;
+            if (parent.Slot!.Dependencies.Contains(node.Slot!)) continue;
+            try
+            {
+                _ = parent.Slot.Get();
+            }
+            catch (Exception)
+            {
+                // The failure being handed up; the next round gives it to the parent's parent.
+            }
+        }
+    }
+
+    /// <summary>Reads a child into a running fold; rethrows the failure <see cref="Prepare"/> met there.</summary>
+    private TDerived Read(Compute compute, Node child)
+    {
+        if (_failure is not { } thrown || !ReferenceEquals(child, _failedNode)) return child.Slot!.Get(compute);
+        _failedNode = null;
+        _failure = null;
+        child.Slot!.TrackTo(((IComputeOps)compute).TrackNode);
+        thrown.Throw();
+        return default!;
     }
 
     /// <summary>The folded value at <paramref name="id"/>.</summary>
@@ -157,14 +261,31 @@ public sealed class SemTree<TValue, TDerived>
     private Node NodeOf(string id) =>
         _nodes.TryGetValue(id, out var n) ? n : throw new KeyNotFoundException($"SemTree: unknown node {id}");
 
-    private sealed class Node(Source<TValue> value)
+    private sealed class Node(Node? parent, Source<TValue> value)
     {
+        internal Node? Parent { get; } = parent;
+
         internal Source<TValue> Value { get; } = value;
 
         internal Source<IReadOnlyList<string>>? ChildKeys { get; set; }
 
-        internal Dictionary<string, Computed<TDerived>> ChildSlots { get; } = new(StringComparer.Ordinal);
+        /// <summary>The child ids as built; <see cref="ChildKeys"/> holds the current ones.</summary>
+        internal IReadOnlyList<string> ChildOrder { get; set; } = [];
+
+        internal Dictionary<string, Node> Children { get; } = new(StringComparer.Ordinal);
 
         internal Computed<TDerived>? Slot { get; set; }
+
+        /// <summary>The children among <paramref name="keys"/>, in that order.</summary>
+        internal List<Node> Live(IReadOnlyList<string> keys)
+        {
+            var live = new List<Node>(keys.Count);
+            foreach (var key in keys)
+            {
+                if (Children.TryGetValue(key, out var child)) live.Add(child);
+            }
+
+            return live;
+        }
     }
 }

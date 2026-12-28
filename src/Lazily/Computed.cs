@@ -94,35 +94,34 @@ public sealed class Computed<T> : ReactiveNode, ITrackable<T>, ICacheable, IDisp
     /// per-dependency, so a node with a second, genuinely-changed dependency still recomputes.
     /// Only a FORCED node (one that directly read the written node) skips the dependency check.
     /// </remarks>
-    internal override bool Refresh()
-    {
-        if (Disposed || _cached) return false;
-        if (_refreshing) return false; // cyclic graph: treat the back-edge as unchanged
-
-        if (_hasValue && !ForceRecompute)
+    internal override bool Refresh() =>
+        BeginRefresh() switch
         {
-            var deps = Dependencies.ToArray();
-            _refreshing = true;
-            var dependencyChanged = false;
-            try
-            {
-                foreach (var d in deps)
-                {
-                    if (d.Refresh()) dependencyChanged = true;
-                }
-            }
-            finally
-            {
-                _refreshing = false;
-            }
-            if (!dependencyChanged)
-            {
-                // Nothing upstream moved: the cached value is still correct.
-                MarkClean();
-                return false;
-            }
-        }
-        return RecomputeNow();
+            RefreshStep.WalkDependencies => RefreshThroughDependencies(),
+            RefreshStep.Recompute => RecomputeNow(),
+            _ => false,
+        };
+
+    internal override bool Stale => !Disposed && !_cached;
+
+    internal override RefreshStep BeginRefresh()
+    {
+        if (Disposed || _cached) return RefreshStep.None;
+        if (_refreshing) return RefreshStep.None; // cyclic graph: treat the back-edge as unchanged
+        if (!_hasValue || ForceRecompute) return RefreshStep.Recompute;
+        _refreshing = true;
+        return RefreshStep.WalkDependencies;
+    }
+
+    internal override void EndDependencyWalk() => _refreshing = false;
+
+    internal override bool FinishRefresh(bool dependencyChanged)
+    {
+        if (dependencyChanged) return RecomputeNow();
+
+        // Nothing upstream moved: the cached value is still correct.
+        MarkClean();
+        return false;
     }
 
     /// <summary>Records that the existing value is current again, without running the compute.</summary>

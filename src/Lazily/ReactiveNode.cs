@@ -97,6 +97,84 @@ public abstract class ReactiveNode
     /// </summary>
     internal virtual bool Refresh() => false;
 
+    /// <summary>Whether reading this node would do any work.</summary>
+    internal virtual bool Stale => false;
+
+    /// <summary>What a pull has to do about one node.</summary>
+    internal enum RefreshStep
+    {
+        /// <summary>Nothing: the value is current.</summary>
+        None,
+
+        /// <summary>Refresh the dependencies, then call <see cref="FinishRefresh"/>.</summary>
+        WalkDependencies,
+
+        /// <summary>Recompute without looking at the dependencies.</summary>
+        Recompute,
+    }
+
+    /// <summary>
+    /// Decides the step for this node. <see cref="RefreshStep.WalkDependencies"/> also marks the
+    /// node as being walked, until <see cref="EndDependencyWalk"/>.
+    /// </summary>
+    internal virtual RefreshStep BeginRefresh() => RefreshStep.None;
+
+    /// <summary>Clears the mark <see cref="BeginRefresh"/> set.</summary>
+    internal virtual void EndDependencyWalk() { }
+
+    /// <summary>Recomputes, or marks the value current when no dependency changed.</summary>
+    /// <returns>Whether the value changed.</returns>
+    internal virtual bool FinishRefresh(bool dependencyChanged) => false;
+
+    /// <summary>One node whose dependencies are being refreshed, and the walk that reached it.</summary>
+    private sealed class DependencyWalk(ReactiveNode node, DependencyWalk? parent)
+    {
+        internal readonly ReactiveNode Node = node;
+        internal readonly DependencyWalk? Parent = parent;
+        internal readonly ReactiveNode[] Dependencies = [.. node.Dependencies];
+        internal int Next;
+        internal bool Changed;
+    }
+
+    /// <summary>
+    /// Refreshes the dependencies of this node, which <see cref="BeginRefresh"/> asked for, and
+    /// finishes it.
+    /// </summary>
+    /// <remarks>
+    /// The nodes being walked are linked frames rather than nested calls: a stack overflow ends the
+    /// process, and a chain of computeds is as long as the data it was built from.
+    /// </remarks>
+    internal bool RefreshThroughDependencies()
+    {
+        var walk = new DependencyWalk(this, parent: null);
+        try
+        {
+            while (true)
+            {
+                if (walk.Next < walk.Dependencies.Length)
+                {
+                    var dependency = walk.Dependencies[walk.Next++];
+                    var step = dependency.BeginRefresh();
+                    if (step == RefreshStep.WalkDependencies)
+                        walk = new DependencyWalk(dependency, walk);
+                    else if (step == RefreshStep.Recompute && dependency.FinishRefresh(dependencyChanged: true))
+                        walk.Changed = true;
+                    continue;
+                }
+
+                walk.Node.EndDependencyWalk();
+                var changed = walk.Node.FinishRefresh(walk.Changed);
+                if (walk.Parent is null) return changed;
+                walk = walk.Parent;
+                if (changed) walk.Changed = true;
+            }
+        }
+        finally
+        {
+            for (var open = walk; open is not null; open = open.Parent) open.Node.EndDependencyWalk();
+        }
+    }
+
     /// <summary>
     /// Registers <paramref name="parent"/> (the recomputing node, if any) as a dependent of
     /// this node, and records the reverse edge.

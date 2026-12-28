@@ -147,7 +147,8 @@ public sealed class ChartDef
             }
         }
 
-        ComputeDepth(Root, 0);
+        RequireAcyclicParents();
+        ComputeDepths();
     }
 
     /// <summary>The root state id.</summary>
@@ -277,10 +278,62 @@ public sealed class ChartDef
     public string ParentOf(string id) =>
         States.TryGetValue(id, out var sd) && sd.Parent is { } p ? p : Root;
 
-    private void ComputeDepth(string id, int depth)
+    private void RequireAcyclicParents()
     {
-        _depth[id] = depth;
-        foreach (var child in Children(id)) ComputeDepth(child, depth + 1);
+        // The states known to lead up to a parentless one.
+        var grounded = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in States.Keys)
+        {
+            var path = new HashSet<string>(StringComparer.Ordinal);
+            for (var cursor = id; cursor is not null && !grounded.Contains(cursor); cursor = States[cursor].Parent)
+            {
+                if (!path.Add(cursor)) throw new ArgumentException($"State '{cursor}' parents form a cycle.");
+            }
+
+            grounded.UnionWith(path);
+        }
+    }
+
+    private void ComputeDepths()
+    {
+        _depth[Root] = 0;
+        var pending = new Stack<string>();
+        pending.Push(Root);
+        while (pending.Count > 0)
+        {
+            var id = pending.Pop();
+            foreach (var child in Children(id))
+            {
+                _depth[child] = _depth[id] + 1;
+                pending.Push(child);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The members of <paramref name="config"/> strictly below <paramref name="anc"/>, in its
+    /// order. Climbs each ancestor link once.
+    /// </summary>
+    internal List<string> ProperDescendants(IEnumerable<string> config, string anc)
+    {
+        var below = new Dictionary<string, bool>(StringComparer.Ordinal) { [anc] = true };
+        var found = new List<string>();
+        var path = new List<string>();
+        foreach (var id in config)
+        {
+            path.Clear();
+            var isBelow = false;
+            for (var cursor = id; cursor is not null; cursor = States[cursor].Parent)
+            {
+                if (below.TryGetValue(cursor, out isBelow)) break;
+                path.Add(cursor);
+            }
+
+            foreach (var step in path) below[step] = isBelow;
+            if (isBelow && !string.Equals(id, anc, StringComparison.Ordinal)) found.Add(id);
+        }
+
+        return found;
     }
 }
 
@@ -480,7 +533,7 @@ public sealed class StateChart
                           def.IsProperDescendant(target, source));
         var lca = isInternal ? source : def.Lca(leaf, target);
 
-        var exit = config.Where(s => def.IsProperDescendant(s, lca)).ToHashSet(StringComparer.Ordinal);
+        var exit = def.ProperDescendants(config, lca).ToHashSet(StringComparer.Ordinal);
         var enter = new HashSet<string>(StringComparer.Ordinal);
 
         if (def.IsHistory(target))
@@ -528,32 +581,46 @@ public sealed class StateChart
 
     private void EnterSubtree(string state, HashSet<string> enter, List<string> actions)
     {
-        enter.Add(state);
-        if (Def.States.TryGetValue(state, out var sd)) actions.AddRange(sd.Entry);
-
-        switch (Def.Kind(state))
+        // Document order, depth first. `initial` may name any declared state, so a descent longer
+        // than the chart has states is going round a cycle.
+        var pending = new Stack<(string State, int Level)>();
+        pending.Push((state, 1));
+        while (pending.Count > 0)
         {
-            case StateKind.Compound when sd?.Initial is { Length: > 0 } initial:
-                EnterSubtree(initial, enter, actions);
-                break;
+            var (id, level) = pending.Pop();
+            if (level > Def.States.Count)
+            {
+                throw new ArgumentException($"State '{id}' initial states form a cycle.");
+            }
 
-            case StateKind.Parallel:
-                foreach (var region in Def.Children(state)) EnterSubtree(region, enter, actions);
-                break;
+            enter.Add(id);
+            if (Def.States.TryGetValue(id, out var sd)) actions.AddRange(sd.Entry);
 
-            case StateKind.Atomic:
-            case StateKind.Final:
-            case StateKind.Compound: // compound WITHOUT an initial child — see the guard above
-            case StateKind.HistoryShallow:
-            case StateKind.HistoryDeep:
-            default:
-                // INTENTIONAL: entering a leaf descends no further, and the two history kinds are
-                // resolved by `RestoreViaHistory` before this walk ever sees them. `Kind` already
-                // fails closed on an unrecognised history spelling, so the only value that can
-                // reach `default` is a StateKind added to the enum without updating this walk —
-                // which must degrade to "leaf", never to a throw, because entry runs on the hot
-                // transition path. Pinned by `EnteringALeafDescendsNoFurther`.
-                break;
+            switch (Def.Kind(id))
+            {
+                case StateKind.Compound when sd?.Initial is { Length: > 0 } initial:
+                    pending.Push((initial, level + 1));
+                    break;
+
+                case StateKind.Parallel:
+                    var regions = Def.Children(id);
+                    for (var i = regions.Count - 1; i >= 0; i--) pending.Push((regions[i], level + 1));
+                    break;
+
+                case StateKind.Atomic:
+                case StateKind.Final:
+                case StateKind.Compound: // compound WITHOUT an initial child — see the guard above
+                case StateKind.HistoryShallow:
+                case StateKind.HistoryDeep:
+                default:
+                    // INTENTIONAL: entering a leaf descends no further, and the two history kinds are
+                    // resolved by `RestoreViaHistory` before this walk ever sees them. `Kind` already
+                    // fails closed on an unrecognised history spelling, so the only value that can
+                    // reach `default` is a StateKind added to the enum without updating this walk —
+                    // which must degrade to "leaf", never to a throw, because entry runs on the hot
+                    // transition path. Pinned by `EnteringALeafDescendsNoFurther`.
+                    break;
+            }
         }
     }
 
@@ -590,7 +657,7 @@ public sealed class StateChart
 
         // Deep: every active state strictly below the region, so the full nested leaf resumes.
         _history[histChild] = new DeepRecording(
-            [.. config.Where(s => Def.IsProperDescendant(s, region) && !Def.IsHistory(s))]);
+            [.. Def.ProperDescendants(config, region).Where(s => !Def.IsHistory(s))]);
     }
 
     private abstract record Recording;
