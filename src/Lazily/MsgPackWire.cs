@@ -331,7 +331,7 @@ public static class MsgPackWire
 
         private string ReadUtf8(int length)
         {
-            if (length < 0 || _position + length > _data.Length)
+            if (length < 0 || length > _data.Length - _position)
             {
                 throw new JsonException("msgpack frame is truncated.");
             }
