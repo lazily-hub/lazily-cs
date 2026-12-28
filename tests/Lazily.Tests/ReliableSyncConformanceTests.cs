@@ -428,10 +428,10 @@ public sealed class ReliableSyncConformanceTests
             var delta = ParseDelta(element);
             queueOutbox.Append(delta.Epoch, delta);
         }
-        Assert.False(
-        queueOutbox.CoalesceToSnapshot(
-        3,
-        new SnapshotMessage(2, [], [], [])));
+        Assert.Equal(
+            queueScenario.GetProperty("coalesce").GetProperty("declined_snapshot").GetBoolean(),
+            !queueOutbox.CoalesceToSnapshot(3, new SnapshotMessage(3, [], [], [])));
+        Assert.Equal(queueScenario.GetProperty("retained_before").GetInt32(), queueOutbox.RetainedDepth);
         var pushedBeforeFusion = QueuePayloads(queueOutbox.ReplayFrom(0).Select(entry => entry.Message));
         Assert.True(queueOutbox.FuseQueueDeltaBatch());
         var fused = Assert.IsType<DeltaMessage>(Assert.Single(queueOutbox.ReplayFrom(0)).Message);

@@ -62,10 +62,28 @@ public interface IDurableOutbox
     /// <summary>The unacknowledged queue depth.</summary>
     int RetainedDepth { get; }
 
-    /// <summary>Collapses the unacknowledged state suffix to one covering snapshot.</summary>
+    /// <summary>
+    /// Replaces the unacknowledged state frames through <paramref name="epoch"/> with
+    /// <paramref name="snapshot"/>, the sender's state at that epoch. Later frames stay.
+    /// </summary>
+    /// <returns>
+    /// Whether it did. It declines, with nothing changed, when the snapshot is of another epoch or
+    /// covers no retained frame, when a covered frame is not graph state (a snapshot would discard
+    /// queue or CRDT operations), and when <paramref name="epoch"/> falls inside a later
+    /// multi-epoch delta, which the receiver would then ignore.
+    /// </returns>
     bool CoalesceToSnapshot(ulong epoch, SnapshotMessage snapshot);
 
-    /// <summary>Fuses a contiguous same-direction queue-op suffix into one multi-epoch delta.</summary>
+    /// <summary>
+    /// Fuses a contiguous same-direction queue-op suffix into one multi-epoch delta. Call it only
+    /// while the peer has applied none of the unacknowledged frames.
+    /// </summary>
+    /// <remarks>
+    /// The outbox does not see what was sent, so it cannot check this. A missing acknowledgement is
+    /// not proof: the peer may have applied a frame whose ack is late or withheld. Such a peer
+    /// ignores the fused delta, whose base epoch is behind it, and misses the rest of the
+    /// operations. When in doubt, do not fuse: unfused frames are always safe to replay.
+    /// </remarks>
     bool FuseQueueDeltaBatch();
 
     /// <summary>Reclaims all unacknowledged frames after peer eviction.</summary>
@@ -146,11 +164,20 @@ where TStore : IOutboxStore
     public bool CoalesceToSnapshot(ulong epoch, SnapshotMessage snapshot)
     {
         Guard.NotNull(snapshot, nameof(snapshot));
-        if (snapshot.Epoch != epoch || epoch <= AckedThrough) return false;
-        Store.ReplaceAfter(
-        AckedThrough,
-        epoch,
-        Encoding.UTF8.GetBytes(IpcWire.Serialize(snapshot)));
+        if (snapshot.Epoch != epoch) return false;
+
+        var retained = ReplayFrom(AckedThrough);
+        var covered = retained.Where(entry => entry.Epoch <= epoch).ToArray();
+        if (covered.Length == 0 || !covered.All(entry => IsStateFrame(entry.Message))) return false;
+        if (retained.Skip(covered.Length)
+            .Any(entry => entry.Message is DeltaMessage later && later.BaseEpoch < epoch))
+        {
+            return false;
+        }
+
+        // The snapshot first: a crash in between leaves deltas that it supersedes.
+        Append(epoch, snapshot);
+        Store.DeleteThrough(epoch - 1);
         return true;
     }
 
@@ -187,6 +214,13 @@ where TStore : IOutboxStore
 
     /// <inheritdoc />
     public void ReclaimUnacked() => Store.DeleteAfter(AckedThrough);
+
+    private static bool IsStateFrame(IpcMessage message) =>
+        message is SnapshotMessage
+        || (message is DeltaMessage delta
+            && !delta.Ops.Any(
+                operation =>
+                    operation is DeltaOp.QueuePush or DeltaOp.QueuePop or DeltaOp.QueueClose));
 
     // INTENTIONAL: null means "not a queue op", which is the whole question this predicate asks.
     // Fusion is an OPTIMIZATION over a suffix of unacked deltas — a null signature disables fusion
