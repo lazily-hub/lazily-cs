@@ -127,6 +127,8 @@ var view = scope.Own(ctx.Computed<int>(c => source.Get(c) * 2));
 scope.Close();   // reverse creation order; effect cleanups run
 ```
 
+`Close()` disposes every member even when a cleanup throws, and then throws the first exception.
+
 **A divergent feedback loop reports exhaustion instead of hanging.** An effect that writes into
 its own dependency cone closes a loop through the *scheduler*, not the graph — it is not a
 dependency cycle, and it runs flat at constant stack depth, so neither acyclicity nor recursion

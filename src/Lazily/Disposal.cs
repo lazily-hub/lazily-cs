@@ -26,6 +26,8 @@
 // an arbitrary user closure — and it matches the reference bindings, which panic. TryGet is the
 // checked form at the boundary.
 
+using System.Runtime.ExceptionServices;
+
 namespace Lazily;
 
 /// <summary>Thrown by a read of a disposed reactive node, and returned by the checked forms.</summary>
@@ -244,12 +246,28 @@ public sealed class TeardownScope
     /// Reverse order matters for effect cleanups, which are observable side effects; graph state
     /// alone is order independent. It also keeps a scope from transiently dangling inside itself,
     /// since dependents go before what they read.
+    /// <para>
+    /// A cleanup that throws does not stop the teardown. Its exception is thrown when all nodes
+    /// are gone; of several exceptions, the first.
+    /// </para>
     /// </remarks>
     public void Close()
     {
         var owned = _owned;
         _owned = [];
         _closed = true;
-        for (var i = owned.Count - 1; i >= 0; i--) _ctx.DisposeNode(owned[i]);
+        ExceptionDispatchInfo? first = null;
+        for (var i = owned.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                _ctx.DisposeNode(owned[i]);
+            }
+            catch (Exception e)
+            {
+                first ??= ExceptionDispatchInfo.Capture(e);
+            }
+        }
+        first?.Throw();
     }
 }

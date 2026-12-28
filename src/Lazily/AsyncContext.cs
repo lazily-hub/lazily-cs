@@ -692,7 +692,7 @@ public sealed class AsyncContext : IAsyncDisposable
         var inFlight = node.InFlight;
         node.InFlight = null;
         _computing.Remove(node);
-        inFlight?.Cts.Cancel();
+        CancelSafe(inFlight?.Cts);
         Deliver(node, new AsyncResult(null, null, Superseded: true));
     }
 
@@ -880,6 +880,22 @@ public sealed class AsyncContext : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Cancels a run. The callbacks that its body registered on the token run here, under the
+    /// lock. They are cleanups, so best-effort as well: an error that left this method would
+    /// strand the caller halfway through a teardown or an invalidation.
+    /// </summary>
+    private static void CancelSafe(CancellationTokenSource? cts)
+    {
+        try
+        {
+            cts?.Cancel();
+        }
+        catch (AggregateException)
+        {
+        }
+    }
+
     internal bool IsEffectActive(AsyncEffectNode node)
     {
         lock (_gate) return !node.Disposed;
@@ -894,7 +910,7 @@ public sealed class AsyncContext : IAsyncDisposable
                 return;
             effect.Disposed = true;
             effect.RerunScheduled = false;
-            effect.Cts?.Cancel();
+            CancelSafe(effect.Cts);
             _effects.Remove(effect);
             DetachUpstream(effect);
             cleanup = effect.Cleanup;
@@ -984,7 +1000,7 @@ public sealed class AsyncContext : IAsyncDisposable
             var inFlight = slot.InFlight;
             slot.InFlight = null;
             _computing.Remove(slot);
-            inFlight?.Cts.Cancel();
+            CancelSafe(inFlight?.Cts);
             Deliver(slot, new AsyncResult(null, new DisposedNodeException(null, "computed"), Superseded: false));
             slot.State = AsyncSlotState.Empty;
             slot.Value = null;
@@ -1040,7 +1056,7 @@ public sealed class AsyncContext : IAsyncDisposable
             {
                 var inFlight = s.InFlight;
                 s.InFlight = null;
-                inFlight?.Cts.Cancel();
+                CancelSafe(inFlight?.Cts);
                 Deliver(s, new AsyncResult(null, new AsyncContextDisposedException(), Superseded: false));
             }
             _computing.Clear();
